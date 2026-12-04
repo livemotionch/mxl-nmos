@@ -215,3 +215,115 @@ async fn the_validator_rejects_broken_documents() {
         &staged["transport_params"][0]
     ));
 }
+
+/// IS-07 event sources (Source, Flow, WebSocket Sender) and event receivers
+/// against IS-04 v1.3.3 and IS-05 v1.2.0 (WebSocket transport).
+#[cfg(feature = "events")]
+#[tokio::test]
+async fn event_resources_match_is04_and_is05() {
+    use mxl_nmos::{EventReceiver, EventSource, ResourceType};
+    let h = harness();
+    h.node
+        .insert_event_source(EventSource::boolean("cam1-pgm", "dev").label("Cam 1 Program"))
+        .unwrap();
+    h.node
+        .insert_event_receiver(
+            EventReceiver::boolean("tally-pgm", "dev").label("LSM A Tally Program"),
+        )
+        .unwrap();
+    let source_id = h.node.resource_id(ResourceType::Source, "cam1-pgm");
+    let flow_id = h.node.resource_id(ResourceType::Flow, "cam1-pgm");
+    let sender_id = h.node.resource_id(ResourceType::Sender, "cam1-pgm");
+    let receiver_id = h.node.resource_id(ResourceType::Receiver, "tally-pgm");
+    for (collection, single, id) in [
+        ("sources", "source.json", source_id),
+        ("flows", "flow.json", flow_id),
+        ("senders", "sender.json", sender_id),
+        ("receivers", "receiver.json", receiver_id),
+    ] {
+        let doc = h.get(&format!("/x-nmos/node/v1.3/{collection}/{id}")).await;
+        validate(IS04, single, &doc);
+    }
+    validate(
+        IS04,
+        "source_data.json",
+        &h.get(&format!("/x-nmos/node/v1.3/sources/{source_id}"))
+            .await,
+    );
+    validate(
+        IS04,
+        "flow_json_data.json",
+        &h.get(&format!("/x-nmos/node/v1.3/flows/{flow_id}")).await,
+    );
+    validate(
+        IS04,
+        "receiver_data.json",
+        &h.get(&format!("/x-nmos/node/v1.3/receivers/{receiver_id}"))
+            .await,
+    );
+    validate(
+        IS04,
+        "device.json",
+        &h.get("/x-nmos/node/v1.3/devices").await[0],
+    );
+    for doc in h.node.resources() {
+        let typ = if doc.get("api").is_some() {
+            "node"
+        } else if doc.get("node_id").is_some() {
+            "device"
+        } else if doc.get("transport").is_some() && doc.get("flow_id").is_some() {
+            "sender"
+        } else if doc.get("transport").is_some() {
+            "receiver"
+        } else if doc.get("source_id").is_some() {
+            "flow"
+        } else {
+            "source"
+        };
+        validate(
+            IS04,
+            "registrationapi-resource-post-request.json",
+            &json!({"type": typ, "data": doc}),
+        );
+    }
+    for (kind, id, role) in [
+        ("senders", sender_id, "sender"),
+        ("receivers", receiver_id, "receiver"),
+    ] {
+        let base = format!("/x-nmos/connection/v1.2/single/{kind}/{id}");
+        let constraints = h.get(&format!("{base}/constraints")).await;
+        validate(IS05, "constraints-schema.json", &constraints);
+        validate(IS05, "constraints-schema-websocket.json", &constraints[0]);
+        assert_eq!(
+            h.get(&format!("{base}/transporttype")).await,
+            json!("urn:x-nmos:transport:websocket")
+        );
+        for leaf in ["staged", "active"] {
+            let doc = h.get(&format!("{base}/{leaf}")).await;
+            validate(IS05, &format!("{role}-response-schema.json"), &doc);
+            validate(
+                IS05,
+                &format!("{role}_transport_params_websocket.json"),
+                &doc["transport_params"][0],
+            );
+        }
+    }
+    // What a controller sends: the sender's active parameters.
+    let active = h
+        .get(&format!(
+            "/x-nmos/connection/v1.2/single/senders/{sender_id}/active"
+        ))
+        .await;
+    let patch = json!({"sender_id": sender_id.to_string(), "master_enable": true,
+                       "activation": {"mode": "activate_immediate"},
+                       "transport_params": active["transport_params"]});
+    validate(IS05, "receiver-stage-schema.json", &patch);
+    let (status, response) = h.patch("receivers", receiver_id, patch).await;
+    assert_eq!(status, 200, "{response}");
+    validate(IS05, "receiver-response-schema.json", &response);
+    validate(
+        IS05,
+        "receiver_transport_params_websocket.json",
+        &response["transport_params"][0],
+    );
+}

@@ -1,7 +1,7 @@
 //! The resource store: what the application inserted, the IS-05 connection state
 //! of every Sender and Receiver, and the IS-04 documents with their versions.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::Ipv4Addr;
 
 use serde_json::{json, Map, Value};
@@ -52,9 +52,84 @@ impl ActivationRecord {
     }
 }
 
+/// The IS-05 transport of a Sender or Receiver.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(not(feature = "events"), allow(dead_code))]
+pub(crate) enum Transport {
+    /// `urn:x-nmos:transport:mxl` (BCP-007-03).
+    #[default]
+    Mxl,
+    /// `urn:x-nmos:transport:websocket` (IS-07 events).
+    Websocket,
+}
+
+impl Transport {
+    pub(crate) fn urn(self) -> &'static str {
+        match self {
+            Self::Mxl => "urn:x-nmos:transport:mxl",
+            Self::Websocket => "urn:x-nmos:transport:websocket",
+        }
+    }
+}
+
+/// `connection_authorization`: `true`, `false` or `"auto"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WsAuth {
+    Auto,
+    Bool(bool),
+}
+
+impl Default for WsAuth {
+    fn default() -> Self {
+        Self::Bool(false)
+    }
+}
+
+/// The transport parameters of a WebSocket (IS-07) Sender or Receiver.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct WsParams {
+    pub connection_uri: Option<String>,
+    pub authorization: WsAuth,
+    /// `ext_is_07_source_id`.
+    pub source_id: Option<Uuid>,
+    /// `ext_is_07_rest_api_url`.
+    pub rest_api_url: Option<String>,
+}
+
+impl WsParams {
+    pub(crate) fn json(&self) -> Value {
+        json!({
+            "connection_uri": self.connection_uri,
+            "connection_authorization": match self.authorization {
+                WsAuth::Auto => json!("auto"),
+                WsAuth::Bool(b) => json!(b),
+            },
+            "ext_is_07_source_id": uuid_json(self.source_id),
+            "ext_is_07_rest_api_url": self.rest_api_url,
+        })
+    }
+
+    /// `auto` resolved: this node never requires authorization.
+    pub(crate) fn resolved(&self) -> Self {
+        Self {
+            authorization: match self.authorization {
+                WsAuth::Auto => WsAuth::Bool(false),
+                other => other,
+            },
+            ..self.clone()
+        }
+    }
+}
+
 /// IS-05 state of one Sender or Receiver.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ConnectionState {
+    /// MXL or WebSocket.
+    pub transport: Transport,
+    /// Staged WebSocket parameters (WebSocket transport only).
+    pub staged_ws: WsParams,
+    /// Active WebSocket parameters (WebSocket transport only).
+    pub active_ws: WsParams,
     pub staged: StagedConnection,
     /// A pending scheduled activation, shown in `/staged` and locking it.
     pub pending: Option<Pending>,
@@ -81,6 +156,8 @@ pub(crate) struct ReceiverEntry {
     pub spec: Receiver,
     pub conn: ConnectionState,
     pub caps_version: TaiTime,
+    /// IS-04 `caps.event_types` (WebSocket receivers).
+    pub event_types: Vec<String>,
 }
 
 /// A published IS-04 document.
@@ -111,6 +188,9 @@ pub(crate) struct Model {
     pub flows: BTreeMap<String, Flow>,
     pub senders: BTreeMap<String, SenderEntry>,
     pub receivers: BTreeMap<String, ReceiverEntry>,
+    /// Keys of Sources and Flows that are IS-07 boolean event sources and flows.
+    pub event_sources: BTreeSet<String>,
+    pub event_flows: BTreeSet<String>,
     pub docs: BTreeMap<(ResourceType, Uuid), Doc>,
     /// Last version of every id ever published, so a re-inserted resource still
     /// gets a later version.
@@ -137,6 +217,8 @@ impl Model {
             flows: BTreeMap::new(),
             senders: BTreeMap::new(),
             receivers: BTreeMap::new(),
+            event_sources: BTreeSet::new(),
+            event_flows: BTreeSet::new(),
             docs: BTreeMap::new(),
             last_versions: HashMap::new(),
             touched: Vec::new(),
@@ -169,6 +251,7 @@ impl Model {
         for parent in &source.parents {
             self.require(ResourceType::Source, parent)?;
         }
+        self.event_sources.remove(&source.key);
         self.sources.insert(source.key.clone(), source);
         Ok(())
     }
@@ -179,6 +262,7 @@ impl Model {
         for parent in &flow.parents {
             self.require(ResourceType::Flow, parent)?;
         }
+        self.event_flows.remove(&flow.key);
         self.flows.insert(flow.key.clone(), flow);
         Ok(())
     }
@@ -189,7 +273,12 @@ impl Model {
             self.require(ResourceType::Flow, flow)?;
         }
         match self.senders.get_mut(&sender.key) {
-            Some(entry) => entry.spec = sender,
+            Some(entry) => {
+                if entry.conn.transport != Transport::Mxl {
+                    entry.conn = ConnectionState::default();
+                }
+                entry.spec = sender;
+            }
             None => {
                 self.senders.insert(
                     sender.key.clone(),
@@ -211,6 +300,10 @@ impl Model {
         self.require(ResourceType::Device, &receiver.device_key)?;
         match self.receivers.get_mut(&receiver.key) {
             Some(entry) => {
+                if entry.conn.transport != Transport::Mxl {
+                    entry.conn = ConnectionState::default();
+                    entry.event_types.clear();
+                }
                 if entry.spec.caps != receiver.caps {
                     entry.caps_version = if now > entry.caps_version {
                         now
@@ -227,6 +320,7 @@ impl Model {
                         spec: receiver,
                         conn: ConnectionState::default(),
                         caps_version: now,
+                        event_types: Vec::new(),
                     },
                 );
             }
@@ -288,6 +382,7 @@ impl Model {
             }
             ResourceType::Source => {
                 self.sources.remove(key);
+                self.event_sources.remove(key);
                 let flows: Vec<String> = self
                     .flows
                     .values()
@@ -303,6 +398,7 @@ impl Model {
             }
             ResourceType::Flow => {
                 self.flows.remove(key);
+                self.event_flows.remove(key);
                 self.senders
                     .retain(|_, s| s.spec.flow_key.as_deref() != Some(key));
                 for flow in self.flows.values_mut() {
@@ -501,6 +597,22 @@ impl Model {
         } else {
             format!("{} {}", settings.label, device.name)
         };
+        let mut controls = vec![json!({
+            "type": "urn:x-nmos:control:sr-ctrl/v1.2",
+            "href": format!("{}/x-nmos/connection/v1.2/", self.base_url(settings)),
+            "authorization": false
+        })];
+        let has_events = self
+            .senders
+            .values()
+            .any(|s| s.spec.device_key == device.key && s.conn.transport == Transport::Websocket);
+        if has_events {
+            controls.push(json!({
+                "type": "urn:x-nmos:control:events/v1.0",
+                "href": format!("{}/x-nmos/events/v1.0/", self.base_url(settings)),
+                "authorization": false
+            }));
+        }
         json!({
             "id": self.id(ResourceType::Device, &device.key).to_string(),
             "label": label,
@@ -510,11 +622,7 @@ impl Model {
             "node_id": self.node_id.to_string(),
             "senders": senders,
             "receivers": receivers,
-            "controls": [{
-                "type": "urn:x-nmos:control:sr-ctrl/v1.2",
-                "href": format!("{}/x-nmos/connection/v1.2/", self.base_url(settings)),
-                "authorization": false
-            }]
+            "controls": controls
         })
     }
 
@@ -534,6 +642,9 @@ impl Model {
         });
         if let Some(rate) = source.grain_rate {
             value["grain_rate"] = rational(rate);
+        }
+        if self.event_sources.contains(&source.key) {
+            value["event_type"] = json!(nmos_boolean());
         }
         if source.format == crate::resources::Format::Audio {
             value["channels"] = Value::Array(
@@ -569,6 +680,9 @@ impl Model {
         });
         if let Some(rate) = flow.grain_rate {
             value["grain_rate"] = rational(rate);
+        }
+        if self.event_flows.contains(&flow.key) {
+            value["event_type"] = json!(nmos_boolean());
         }
         match &flow.format {
             FlowFormat::Video {
@@ -620,7 +734,7 @@ impl Model {
                 .map(|f| json!(self.id(ResourceType::Flow, f).to_string()))
                 .unwrap_or(Value::Null),
             "device_id": self.id(ResourceType::Device, &sender.spec.device_key).to_string(),
-            "transport": "urn:x-nmos:transport:mxl",
+            "transport": sender.conn.transport.urn(),
             "interface_bindings": [],
             "manifest_href": Value::Null,
             "subscription": {
@@ -635,6 +749,9 @@ impl Model {
         let active = &receiver.conn.active;
         let spec = &receiver.spec;
         let mut caps = json!({"media_types": spec.caps.media_types});
+        if !receiver.event_types.is_empty() {
+            caps["event_types"] = json!(receiver.event_types);
+        }
         if !spec.caps.constraint_sets.is_empty() {
             caps["constraint_sets"] = Value::Array(spec.caps.constraint_sets.clone());
             caps["version"] = json!(spec
@@ -653,7 +770,7 @@ impl Model {
             "format": spec.format.urn(),
             "caps": caps,
             "device_id": self.id(ResourceType::Device, &spec.device_key).to_string(),
-            "transport": "urn:x-nmos:transport:mxl",
+            "transport": receiver.conn.transport.urn(),
             "interface_bindings": [],
             "subscription": {
                 "sender_id": if active.master_enable { uuid_json(active.peer_id) } else { Value::Null },
@@ -671,13 +788,17 @@ impl Model {
         activation: ActivationRecord,
     ) -> Value {
         let staged = &conn.staged;
+        let params = match conn.transport {
+            Transport::Mxl => json!({
+                "mxl_domain_id": param_json(staged.mxl_domain_id),
+                "mxl_flow_id": param_json(staged.mxl_flow_id)
+            }),
+            Transport::Websocket => conn.staged_ws.json(),
+        };
         let mut value = json!({
             "master_enable": staged.master_enable,
             "activation": activation.json(),
-            "transport_params": [{
-                "mxl_domain_id": param_json(staged.mxl_domain_id),
-                "mxl_flow_id": param_json(staged.mxl_flow_id)
-            }]
+            "transport_params": [params]
         });
         peer_fields(&mut value, role, staged.peer_id);
         value
@@ -685,13 +806,17 @@ impl Model {
 
     pub(crate) fn active_json(&self, role: Role, conn: &ConnectionState) -> Value {
         let active = &conn.active;
+        let params = match conn.transport {
+            Transport::Mxl => json!({
+                "mxl_domain_id": uuid_json(active.mxl_domain_id),
+                "mxl_flow_id": uuid_json(active.mxl_flow_id)
+            }),
+            Transport::Websocket => conn.active_ws.json(),
+        };
         let mut value = json!({
             "master_enable": active.master_enable,
             "activation": conn.active_activation.json(),
-            "transport_params": [{
-                "mxl_domain_id": uuid_json(active.mxl_domain_id),
-                "mxl_flow_id": uuid_json(active.mxl_flow_id)
-            }]
+            "transport_params": [params]
         });
         peer_fields(&mut value, role, active.peer_id);
         value
@@ -708,6 +833,21 @@ pub(crate) fn constraints_json(domains: &[MxlDomain]) -> Value {
         json!({"enum": ids})
     };
     json!([{"mxl_domain_id": domain, "mxl_flow_id": {}}])
+}
+
+/// The constraints of a WebSocket (IS-07) Sender or Receiver: the four
+/// parameters of the tally contract, unconstrained.
+pub(crate) fn ws_constraints_json() -> Value {
+    json!([{
+        "connection_uri": {},
+        "connection_authorization": {},
+        "ext_is_07_source_id": {},
+        "ext_is_07_rest_api_url": {}
+    }])
+}
+
+fn nmos_boolean() -> &'static str {
+    "boolean"
 }
 
 fn peer_fields(value: &mut Value, role: Role, peer: Option<Uuid>) {

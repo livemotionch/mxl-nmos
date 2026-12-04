@@ -22,12 +22,15 @@ const ALLOWED_METHODS: &str = "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS";
 impl Node {
     /// The `/x-nmos` routes with CORS, to merge into an application's router.
     pub fn router(&self) -> Router {
-        Router::new()
+        let router = Router::new()
             .route("/x-nmos", any(dispatch))
             .route("/x-nmos/", any(dispatch))
             .route("/x-nmos/{*path}", any(dispatch))
-            .with_state(self.clone())
-            .layer(cors_layer())
+            .with_state(self.clone());
+        // The IS-07 Events API and WebSocket of the node's event sources.
+        #[cfg(feature = "events")]
+        let router = router.merge(self.inner.events.router());
+        router.layer(cors_layer())
     }
 
     /// Bind the node's own listener (for example on `NMOS_PORT`). A bind failure

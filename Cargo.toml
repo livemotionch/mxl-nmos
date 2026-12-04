@@ -1,19 +1,26 @@
 [package]
 name = "mxl-nmos"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.97"
 license = "MIT OR Apache-2.0"
 authors = ["Adrian Hilber <LeeO86@users.noreply.github.com>"]
-description = "AMWA NMOS node (IS-04 v1.3, IS-05 v1.2, BCP-007-03) for MXL media functions"
-repository = "https://github.com/LeeO86/mxl-nmos"
+description = "AMWA NMOS node (IS-04 v1.3, IS-05 v1.2, BCP-007-03, IS-07 behind the events feature) for MXL media functions"
+repository = "https://github.com/livemotionch/mxl-nmos"
 readme = "README.md"
 keywords = ["nmos", "mxl", "amwa", "broadcast"]
 categories = ["network-programming", "multimedia"]
 publish = false
 
+[workspace]
+members = [".", "nmos-events", "is07-kit"]
+
 [features]
 default = []
+# IS-07 event sources (WebSocket senders) and event receivers as node resources,
+# with the nmos-events crate's Events API and WebSocket server on the node's
+# HTTP server and its client behind event receivers.
+events = ["dep:nmos-events"]
 # mDNS/DNS-SD registry browsing and node advertisement. Even with the feature,
 # both stay off unless `Settings::dns_sd` is true.
 dns-sd = ["dep:mdns-sd"]
@@ -23,6 +30,7 @@ axum = { version = "0.8.9", default-features = false, features = ["http1", "json
 futures = "0.3"
 hostname = "0.4"
 mdns-sd = { version = "0.21", optional = true }
+nmos-events = { version = "0.1.0", path = "nmos-events", optional = true }
 network-interface = "2.0"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 serde = { version = "1.0", features = ["derive"] }

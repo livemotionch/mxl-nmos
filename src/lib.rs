@@ -1,6 +1,8 @@
 //! An AMWA NMOS Node for MXL media functions: IS-04 v1.3 Node API, IS-05 v1.2
 //! Connection API and the BCP-007-03 MXL transport, with registration to a static
-//! registry (and DNS-SD behind the `dns-sd` feature).
+//! registry (and DNS-SD behind the `dns-sd` feature). With the `events` feature, also
+//! IS-07 boolean event sources and WebSocket event receivers (`Node::insert_event_source`,
+//! `Node::insert_event_receiver`).
 //!
 //! The crate knows nothing about media: MXL domain and flow ids are UUIDs, and the
 //! application reads and writes MXL itself. It is shaped like the nmos-cpp nodes of
@@ -56,6 +58,8 @@ mod address;
 pub mod clock;
 #[cfg(feature = "dns-sd")]
 mod dns_sd;
+#[cfg(feature = "events")]
+mod events;
 mod http;
 pub mod ids;
 mod is05;
@@ -74,7 +78,14 @@ pub use activation::{
     SavedConnection, StagedConnection,
 };
 pub use address::first_routable_ipv4;
+#[cfg(feature = "events")]
+pub use events::{
+    EventActivation, EventActivationHandler, EventReceiver, EventSource, MEDIA_TYPE_JSON,
+};
 pub use http::Server;
+/// The `nmos-events` crate the `events` feature builds on.
+#[cfg(feature = "events")]
+pub use nmos_events;
 pub use node::Node;
 pub use resources::{
     add_group_hint, group_hint, media_types, Channel, Component, Device, Flow, FlowFormat, Format,

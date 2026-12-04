@@ -1,19 +1,19 @@
 [package]
 name = "mxl-nmos"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.97"
 license = "MIT OR Apache-2.0"
 authors = ["Adrian Hilber <LeeO86@users.noreply.github.com>"]
-description = "AMWA NMOS node (IS-04 v1.3, IS-05 v1.2, BCP-007-03) for MXL media functions"
-repository = "https://github.com/LeeO86/mxl-nmos"
+description = "AMWA NMOS node (IS-04 v1.3, IS-05 v1.2, BCP-007-03, IS-07 behind the events feature) for MXL media functions"
+repository = "https://github.com/livemotionch/mxl-nmos"
 readme = "README.md"
 keywords = ["nmos", "mxl", "amwa", "broadcast"]
 categories = ["network-programming", "multimedia"]
 publish = false
 
 [workspace]
-members = [".", "nmos-events"]
+members = [".", "nmos-events", "is07-kit"]
 
 [features]
 default = []

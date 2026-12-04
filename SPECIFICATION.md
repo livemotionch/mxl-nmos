@@ -132,8 +132,16 @@ any other application model.
 
 ### Not in scope
 
-Registry or Query API server, controller functions, IS-07/08/11/12, SDP for RTP,
+Registry or Query API server, controller functions, IS-08/11/12, SDP for RTP,
 authorisation (IS-10).
+
+**IS-07 is in scope since 0.2.0 (Livemotion fork), behind the `events` feature:**
+boolean event sources (Source, Flow, WebSocket Sender; Events API and WebSocket on the
+node's server) and WebSocket event receivers, built on the workspace crate
+`nmos-events`; the IS-07 conformance kit is the workspace crate `is07-kit`. The wire
+contract is lm-mxl-stack `docs/tally-is07.md` §4.2.1. Without the feature the crate is
+unchanged. Other IS-07 event types (number, string), the MQTT transport and IS-07
+authorization stay out of scope.
 
 ## Tests and CI (in `mxl-nmos`)
 

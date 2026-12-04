@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.2.0 (Livemotion fork, tag `v0.2.0-lm.1`) - 2026-12-04
+
+- The repository is a Cargo workspace: `mxl-nmos` (root, API unchanged),
+  `nmos-events` 0.1.0 and `is07-kit` 0.1.0.
+- `nmos-events`: IS-07 v1.0 over WebSocket for boolean sources. `EventSources`
+  (Events API and WebSocket server as an axum router), `EventsClient`
+  (subscriptions keyed by the caller's key, one WebSocket per `connection_uri`,
+  health every 5 s, lost after 12 s, reconnect 1 s → 5 s), `protocol` (messages,
+  TAI timestamps).
+- `mxl-nmos` feature `events`: `Node::insert_event_source` (boolean Source, Flow and
+  WebSocket Sender; IS-05 `active` with `connection_uri`, `connection_authorization`,
+  `ext_is_07_source_id`, `ext_is_07_rest_api_url`; Events API and WebSocket on the
+  node's server; the Device's `urn:x-nmos:control:events/v1.0`), `set_event`,
+  `set_event_at`, `event_value`, `Node::insert_event_receiver` (WebSocket Receiver,
+  `caps.event_types`, IS-05 constraints of the four parameters),
+  `NodeImplementation::on_event_activation` (`EventActivation`) and
+  `NodeImplementation::events_client` (receivers wired to an `EventsClient`).
+  Without the feature nothing changes.
+- `is07-kit`: `is07-fake-source` and `is07-probe` for the IS-07 conformance scenarios.
+- Internal: IS-05 handling is per transport (MXL or WebSocket); IS-07 Senders and
+  Receivers are not part of `connections()`/`restore()`.
+
 ## 0.1.1 - 2026-10-11
 
 - `NMOS_REGISTRY_ADDRESS` and `NMOS_QUERY_ADDRESS` accept a DNS name (for example a

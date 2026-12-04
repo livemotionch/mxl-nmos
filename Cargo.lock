@@ -807,6 +807,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "791930b43c0d5973160d90a8f3894509f2b273430f5c5c73b668636d0287c5c0"
 
 [[package]]
+name = "is07-kit"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "mxl-nmos",
+ "nmos-events",
+ "reqwest",
+ "serde_json",
+ "tokio",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "itoa"
 version = "1.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1042,7 +1056,7 @@ dependencies = [
 
 [[package]]
 name = "mxl-nmos"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "axum",
  "futures",

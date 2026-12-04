@@ -1,0 +1,22 @@
+[package]
+name = "is07-kit"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.97"
+license = "MIT OR Apache-2.0"
+description = "IS-07 conformance kit: is07-fake-source (an NMOS node with boolean IS-07 sources set over REST) and is07-probe (IS-05 connect/disconnect of event receivers, watching sources)"
+repository = "https://github.com/livemotionch/mxl-nmos"
+publish = false
+
+[dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
+mxl-nmos = { path = "..", features = ["events"] }
+nmos-events = { path = "../nmos-events" }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+serde_json = "1.0"
+tokio = { version = "1.52", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1.23", features = ["v4"] }
+
+[dev-dependencies]
+tokio = { version = "1.52", features = ["full"] }

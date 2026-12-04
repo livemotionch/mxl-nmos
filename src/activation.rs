@@ -191,6 +191,8 @@ pub struct NodeImplementation {
     pub(crate) domains: Option<DomainProvider>,
     pub(crate) on_connections_changed: Option<ConnectionsChanged>,
     pub(crate) clock: SharedClock,
+    #[cfg(feature = "events")]
+    pub(crate) on_event_activation: Option<crate::events::EventActivationHandler>,
 }
 
 impl NodeImplementation {
@@ -205,6 +207,8 @@ impl NodeImplementation {
             domains: None,
             on_connections_changed: None,
             clock: Arc::new(SystemClock),
+            #[cfg(feature = "events")]
+            on_event_activation: None,
         }
     }
 

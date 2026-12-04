@@ -18,7 +18,10 @@ use crate::address::{first_routable_ipv4, hostname_string, interfaces_json};
 use crate::clock::TaiTime;
 use crate::ids;
 use crate::is05::{parse_patch, ActivationRequest, StagePatch};
-use crate::model::{constraints_json, ActivationRecord, Doc, Mode, Model, Pending};
+use crate::model::{
+    constraints_json, ws_constraints_json, ActivationRecord, Doc, Mode, Model, Pending, Transport,
+    WsParams,
+};
 use crate::registration::RegistrationState;
 use crate::resources::{Device, Flow, Receiver, ResourceType, Sender, Source};
 use crate::settings::Settings;
@@ -29,6 +32,35 @@ pub(crate) type Reply = (u16, Value);
 
 /// A scheduled activation is prepared this long before its time.
 const FINE_WAIT: Duration = Duration::from_millis(2);
+
+/// What an activation of a WebSocket (IS-07) Sender or Receiver hands the
+/// application.
+#[derive(Debug, Clone)]
+#[cfg_attr(not(feature = "events"), allow(dead_code))]
+pub(crate) struct WsActivation {
+    pub role: Role,
+    pub key: String,
+    pub nmos_id: Uuid,
+    pub master_enable: bool,
+    pub peer_id: Option<Uuid>,
+    pub params: WsParams,
+    pub cause: Cause,
+}
+
+/// A prepared activation.
+enum Prepared {
+    Mxl {
+        activation: Activation,
+        resolved: (Option<Uuid>, Option<Uuid>),
+    },
+    Ws(WsActivation),
+}
+
+/// What an accepted activation makes active.
+struct Done {
+    active: ActiveConnection,
+    ws: Option<WsParams>,
+}
 
 /// An NMOS Node. Cheap to clone; all clones share one node.
 #[derive(Clone)]
@@ -49,6 +81,9 @@ pub(crate) struct Inner {
     pub changed: Notify,
     pub shutdown_signal: tokio::sync::watch::Sender<bool>,
     pub task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// IS-07 boolean sources served on the node's HTTP server.
+    #[cfg(feature = "events")]
+    pub events: nmos_events::EventSources,
 }
 
 impl std::fmt::Debug for Node {
@@ -102,6 +137,8 @@ impl Node {
                 changed: Notify::new(),
                 shutdown_signal: tokio::sync::watch::channel(false).0,
                 task: Mutex::new(None),
+                #[cfg(feature = "events")]
+                events: nmos_events::EventSources::new(),
             }),
         })
     }
@@ -139,7 +176,10 @@ impl Node {
         self.inner.changed.notify_one();
     }
 
-    fn mutate<T>(&self, f: impl FnOnce(&mut Model) -> Result<T, Error>) -> Result<T, Error> {
+    pub(crate) fn mutate<T>(
+        &self,
+        f: impl FnOnce(&mut Model) -> Result<T, Error>,
+    ) -> Result<T, Error> {
         let mut model = self.model();
         let result = f(&mut model)?;
         self.changed(&mut model);
@@ -181,7 +221,10 @@ impl Node {
 
     /// Remove a resource and every resource that refers to it.
     pub fn erase(&self, typ: ResourceType, key: &str) -> Result<(), Error> {
-        self.mutate(|m| m.erase(typ, key))
+        self.mutate(|m| m.erase(typ, key))?;
+        #[cfg(feature = "events")]
+        self.sync_event_sources();
+        Ok(())
     }
 
     /// Set the staged parameters of a Sender or Receiver from the application
@@ -226,19 +269,29 @@ impl Node {
 
     // ---- persistence (G9) -------------------------------------------------
 
-    /// The active state of every Sender and Receiver.
+    /// The active state of every MXL Sender and Receiver (IS-07 WebSocket
+    /// Senders and Receivers are not saved: their controller activates them again).
     pub fn connections(&self) -> Vec<SavedConnection> {
         let model = self.model();
-        let senders = model.senders.values().map(|e| SavedConnection {
-            role: Role::Sender,
-            key: e.spec.key.clone(),
-            active: e.conn.active.clone(),
-        });
-        let receivers = model.receivers.values().map(|e| SavedConnection {
-            role: Role::Receiver,
-            key: e.spec.key.clone(),
-            active: e.conn.active.clone(),
-        });
+        let mxl = |t: Transport| t == Transport::Mxl;
+        let senders = model
+            .senders
+            .values()
+            .filter(|e| mxl(e.conn.transport))
+            .map(|e| SavedConnection {
+                role: Role::Sender,
+                key: e.spec.key.clone(),
+                active: e.conn.active.clone(),
+            });
+        let receivers = model
+            .receivers
+            .values()
+            .filter(|e| mxl(e.conn.transport))
+            .map(|e| SavedConnection {
+                role: Role::Receiver,
+                key: e.spec.key.clone(),
+                active: e.conn.active.clone(),
+            });
         senders.chain(receivers).collect()
     }
 
@@ -252,7 +305,10 @@ impl Node {
         let mut failed = Vec::new();
         for entry in saved {
             let typ = resource_type(entry.role);
-            let exists = self.model().conn(entry.role, &entry.key).is_some();
+            let exists = self
+                .model()
+                .conn(entry.role, &entry.key)
+                .is_some_and(|c| c.transport == Transport::Mxl);
             if !exists {
                 continue;
             }
@@ -321,6 +377,103 @@ impl Node {
                 "the activation did not complete within {} ms",
                 timeout.as_millis()
             )),
+        }
+    }
+
+    #[cfg(feature = "events")]
+    async fn call_ws_handler(&self, activation: WsActivation) -> Result<(), String> {
+        let Some(handler) = self.inner.implementation.on_event_activation.clone() else {
+            return Ok(());
+        };
+        let timeout = self.inner.settings.activation_timeout;
+        match tokio::time::timeout(timeout, handler(activation.into())).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(rejected)) => Err(rejected.0),
+            Err(_) => Err(format!(
+                "the activation did not complete within {} ms",
+                timeout.as_millis()
+            )),
+        }
+    }
+
+    #[cfg(not(feature = "events"))]
+    async fn call_ws_handler(&self, _activation: WsActivation) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Resolve the staged state of one Sender or Receiver into what the
+    /// activation hands the application.
+    fn prepare(
+        &self,
+        model: &mut Model,
+        role: Role,
+        key: &str,
+        domains: &[MxlDomain],
+        cause: Cause,
+    ) -> Result<Prepared, String> {
+        let id = model.id(resource_type(role), key);
+        let conn = model
+            .conn(role, key)
+            .ok_or_else(|| "not found".to_string())?;
+        if conn.transport == Transport::Websocket {
+            return Ok(Prepared::Ws(WsActivation {
+                role,
+                key: key.to_string(),
+                nmos_id: id,
+                master_enable: conn.staged.master_enable,
+                peer_id: conn.staged.peer_id,
+                params: conn.staged_ws.resolved(),
+                cause,
+            }));
+        }
+        let resolved = self.resolve(model, role, key, domains)?;
+        let conn = model.conn(role, key).expect("checked above");
+        Ok(Prepared::Mxl {
+            activation: Activation {
+                role,
+                key: key.to_string(),
+                nmos_id: id,
+                master_enable: conn.staged.master_enable,
+                mxl_domain_id: resolved.0,
+                domain_path: domain_path(domains, resolved.0),
+                mxl_flow_id: resolved.1,
+                peer_id: conn.staged.peer_id,
+                cause,
+            },
+            resolved,
+        })
+    }
+
+    /// Call the application with a prepared activation.
+    async fn execute(&self, prepared: Prepared) -> Result<Done, String> {
+        match prepared {
+            Prepared::Mxl {
+                activation,
+                resolved,
+            } => {
+                let active = ActiveConnection {
+                    master_enable: activation.master_enable,
+                    peer_id: activation.peer_id,
+                    mxl_domain_id: resolved.0,
+                    mxl_flow_id: resolved.1,
+                };
+                self.call_handler(activation).await?;
+                Ok(Done { active, ws: None })
+            }
+            Prepared::Ws(activation) => {
+                let active = ActiveConnection {
+                    master_enable: activation.master_enable,
+                    peer_id: activation.peer_id,
+                    mxl_domain_id: None,
+                    mxl_flow_id: None,
+                };
+                let params = activation.params.clone();
+                self.call_ws_handler(activation).await?;
+                Ok(Done {
+                    active,
+                    ws: Some(params),
+                })
+            }
         }
     }
 
@@ -397,14 +550,21 @@ impl Node {
         body: &Value,
         bulk: bool,
     ) -> Result<Reply, Reply> {
-        let patch = parse_patch(role, body).map_err(|e| api_error(400, &e))?;
+        let transport = {
+            let model = self.model();
+            model
+                .key_for(role, id)
+                .and_then(|key| model.conn(role, &key).map(|c| c.transport))
+                .unwrap_or_default()
+        };
+        let patch = parse_patch(role, transport, body).map_err(|e| api_error(400, &e))?;
         let _guard = self.inner.activation_lock.lock().await;
         let domains = self.domains();
         let key = self
             .model()
             .key_for(role, id)
             .ok_or_else(|| api_error(404, "sender or receiver not found"))?;
-        let (activation, resolved) = {
+        let prepared = {
             let mut model = self.model();
             let conn = model
                 .conn(role, &key)
@@ -416,11 +576,17 @@ impl Node {
                 ));
             }
             let mut staged = conn.staged.clone();
+            let mut staged_ws = conn.staged_ws.clone();
             patch
                 .apply(role, &mut staged, &domains)
                 .map_err(|e| api_error(400, &e))?;
+            // A WebSocket Sender's parameters are its own (its URI and source).
+            if role == Role::Receiver {
+                patch.ws.apply(&mut staged_ws);
+            }
             let conn = model.conn_mut(role, &key).expect("checked above");
             conn.staged = staged;
+            conn.staged_ws = staged_ws;
             match patch.activation {
                 None => {
                     let conn = model.conn(role, &key).expect("checked above");
@@ -442,26 +608,12 @@ impl Node {
                 }
                 Some(ActivationRequest::Immediate) => {}
             }
-            let resolved = self
-                .resolve(&mut model, role, &key, &domains)
-                .map_err(|e| api_error(500, &e))?;
-            let conn = model.conn(role, &key).expect("checked above");
-            let activation = Activation {
-                role,
-                key: key.clone(),
-                nmos_id: id,
-                master_enable: conn.staged.master_enable,
-                mxl_domain_id: resolved.0,
-                domain_path: domain_path(&domains, resolved.0),
-                mxl_flow_id: resolved.1,
-                peer_id: conn.staged.peer_id,
-                cause: if bulk { Cause::Bulk } else { Cause::Immediate },
-            };
-            (activation, resolved)
+            let cause = if bulk { Cause::Bulk } else { Cause::Immediate };
+            self.prepare(&mut model, role, &key, &domains, cause)
+                .map_err(|e| api_error(500, &e))?
         };
-        let peer = activation.peer_id;
-        let master_enable = activation.master_enable;
-        self.call_handler(activation)
+        let done = self
+            .execute(prepared)
             .await
             .map_err(|e| api_error(500, &e))?;
         let now = self.now();
@@ -470,24 +622,25 @@ impl Node {
             requested_time: None,
             activation_time: Some(now),
         };
+        let mxl = done.ws.is_none();
         let reply = {
             let mut model = self.model();
             let conn = model
                 .conn_mut(role, &key)
                 .ok_or_else(|| api_error(404, "sender or receiver not found"))?;
-            conn.active = ActiveConnection {
-                master_enable,
-                peer_id: peer,
-                mxl_domain_id: resolved.0,
-                mxl_flow_id: resolved.1,
-            };
+            conn.active = done.active;
+            if let Some(ws) = done.ws {
+                conn.active_ws = ws;
+            }
             conn.active_activation = record;
             model.touch(resource_type(role), &key);
             self.changed(&mut model);
             let conn = model.conn(role, &key).expect("present");
             model.staged_json(role, conn, record)
         };
-        self.connections_changed();
+        if mxl {
+            self.connections_changed();
+        }
         Ok((200, reply))
     }
 
@@ -547,57 +700,20 @@ impl Node {
         let domains = self.domains();
         let prepared = {
             let mut model = self.model();
-            let still_pending = model
-                .conn(role, &key)
-                .and_then(|c| c.pending)
-                .is_some_and(|p| p.seq == seq);
-            if !still_pending {
-                return;
-            }
-            let id = model.id(resource_type(role), &key);
             let record = model
                 .conn(role, &key)
                 .and_then(|c| c.pending)
+                .filter(|p| p.seq == seq)
                 .map(|p| p.record);
-            match self.resolve(&mut model, role, &key, &domains) {
-                Ok(resolved) => {
-                    let conn = model.conn(role, &key).expect("pending");
-                    Ok((
-                        Activation {
-                            role,
-                            key: key.clone(),
-                            nmos_id: id,
-                            master_enable: conn.staged.master_enable,
-                            mxl_domain_id: resolved.0,
-                            domain_path: domain_path(&domains, resolved.0),
-                            mxl_flow_id: resolved.1,
-                            peer_id: conn.staged.peer_id,
-                            cause: Cause::Scheduled,
-                        },
-                        resolved,
-                        record.unwrap_or_default(),
-                    ))
-                }
-                Err(err) => Err(err),
-            }
+            let Some(record) = record else {
+                return;
+            };
+            self.prepare(&mut model, role, &key, &domains, Cause::Scheduled)
+                .map(|prepared| (prepared, record))
         };
         self.wait_until(at).await;
         let result = match prepared {
-            Ok((activation, resolved, record)) => {
-                let peer = activation.peer_id;
-                let master_enable = activation.master_enable;
-                self.call_handler(activation).await.map(|()| {
-                    (
-                        ActiveConnection {
-                            master_enable,
-                            peer_id: peer,
-                            mxl_domain_id: resolved.0,
-                            mxl_flow_id: resolved.1,
-                        },
-                        record,
-                    )
-                })
-            }
+            Ok((prepared, record)) => self.execute(prepared).await.map(|done| (done, record)),
             Err(err) => Err(err),
         };
         let mut model = self.model();
@@ -609,8 +725,12 @@ impl Node {
         }
         conn.pending = None;
         match result {
-            Ok((active, record)) => {
-                conn.active = active;
+            Ok((done, record)) => {
+                let mxl = done.ws.is_none();
+                conn.active = done.active;
+                if let Some(ws) = done.ws {
+                    conn.active_ws = ws;
+                }
                 conn.active_activation = ActivationRecord {
                     activation_time: Some(at),
                     ..record
@@ -618,7 +738,9 @@ impl Node {
                 model.touch(resource_type(role), &key);
                 self.changed(&mut model);
                 drop(model);
-                self.connections_changed();
+                if mxl {
+                    self.connections_changed();
+                }
             }
             Err(err) => {
                 tracing::warn!("scheduled activation of {role:?} {key} failed: {err}");
@@ -711,6 +833,9 @@ impl Node {
         let model = self.model();
         let list = |items: &[&str]| Ok((200, json!(items)));
         match parts {
+            ["x-nmos"] if !model.event_sources.is_empty() => {
+                list(&["node/", "connection/", "events/"])
+            }
             ["x-nmos"] => list(&["node/", "connection/"]),
             ["x-nmos", "node"] => list(&["v1.3/"]),
             ["x-nmos", "connection"] => list(&["v1.2/"]),
@@ -806,14 +931,17 @@ impl Node {
                         ),
                     )),
                     "active" => Ok((200, model.active_json(role, conn))),
+                    "constraints" if conn.transport == Transport::Websocket => {
+                        Ok((200, ws_constraints_json()))
+                    }
                     "constraints" => {
                         drop(model);
                         Ok((200, constraints_json(&self.domains())))
                     }
-                    "transporttype" => Ok((200, json!("urn:x-nmos:transport:mxl"))),
+                    "transporttype" => Ok((200, json!(conn.transport.urn()))),
                     "transportfile" if role == Role::Sender => Err(api_error(
                         404,
-                        "MXL senders do not provide a transport file",
+                        "MXL and WebSocket senders do not provide a transport file",
                     )),
                     _ => Err(api_error(404, "not found")),
                 }
@@ -861,6 +989,8 @@ impl Node {
     /// registration order with the Node last, within `timeout` (G8).
     pub async fn shutdown(&self, timeout: Duration) {
         self.inner.shutdown.store(true, Ordering::SeqCst);
+        #[cfg(feature = "events")]
+        self.inner.events.close_connections();
         self.inner.shutdown_signal.send_replace(true);
         self.inner.changed.notify_one();
         let handle = lock(&self.inner.task).take();

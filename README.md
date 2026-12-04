@@ -6,6 +6,12 @@ IS-05 v1.2 Connection API and the BCP-007-03 MXL transport
 
 Used by the media functions in [mxl-stack](https://github.com/LeeO86/mxl-stack), a collection of open-source MXL media functions.
 
+This is the Livemotion fork (`livemotionch/mxl-nmos`). It adds IS-07 events over
+WebSocket (tally): the [`nmos-events`](nmos-events) crate, the `events` feature of
+`mxl-nmos` and an IS-07 conformance kit ([`is07-kit`](is07-kit)). The repository is a
+Cargo workspace of these three crates; `mxl-nmos` stays at the root with its API
+unchanged.
+
 It was extracted from the NMOS node of [`LeeO86/strom`](https://github.com/LeeO86/strom)
 (see [`docs/extraction-plan.md`](docs/extraction-plan.md)) and is used by Strom and by
 [`LeeO86/mxl-audio-mixer`](https://github.com/LeeO86/mxl-audio-mixer).
@@ -20,9 +26,13 @@ Depend on a release tag, never on a branch:
 
 ```toml
 [dependencies]
-mxl-nmos = { git = "https://github.com/LeeO86/mxl-nmos", tag = "v0.1.1" }
+mxl-nmos = { git = "https://github.com/livemotionch/mxl-nmos", tag = "v0.2.0-lm.1" }
 # DNS-SD (mDNS) registry browsing and node advertisement, off by default:
-# mxl-nmos = { git = "…", tag = "v0.1.1", features = ["dns-sd"] }
+# mxl-nmos = { git = "…", tag = "v0.2.0-lm.1", features = ["dns-sd"] }
+# IS-07 event sources and receivers as node resources (see below):
+# mxl-nmos = { git = "…", tag = "v0.2.0-lm.1", features = ["events"] }
+# Only IS-07 (no node), e.g. next to another NMOS node implementation:
+# nmos-events = { git = "https://github.com/livemotionch/mxl-nmos", tag = "v0.2.0-lm.1" }
 ```
 
 The API follows the nmos-cpp nodes of the sibling media functions: one call per
@@ -64,6 +74,106 @@ sender, one audio receiver, a fake activation handler, registration.
 NMOS_HOST_ADDRESS=192.0.2.10 NMOS_REGISTRY_ADDRESS=192.0.2.20 NMOS_REGISTRY_PORT=8010 \
     cargo run --example mxl_node
 ```
+
+## IS-07 events (feature `events`)
+
+IS-07 v1.0 over the WebSocket transport, for boolean sources (tally). The wire contract
+is the one of lm-mxl-stack `docs/tally-is07.md` §4.2.1.
+
+**Event sources.** `insert_event_source` inserts a boolean Source
+(`urn:x-nmos:format:data`, `event_type: boolean`), its Flow (`application/json`) and a
+Sender on `urn:x-nmos:transport:websocket`, all with the same key. The Sender's IS-05
+`active` carries the four parameters receivers copy; the node's HTTP server serves the
+Events API (`/x-nmos/events/v1.0/sources/{id}/{type,state}`) and the WebSocket
+(`/x-nmos/events/ws`); the Device lists the `urn:x-nmos:control:events/v1.0` control.
+
+```rust,ignore
+node.insert_event_source(EventSource::boolean("cam1-pgm", "mixer").label("Cam 1 Program"))?;
+node.set_event("cam1-pgm", true)?;                        // origin_timestamp now
+node.set_event_at("cam1-pgm", false, origin_of_the_cut)?; // nmos_events::Timestamp (TAI)
+```
+
+```json
+GET /x-nmos/connection/v1.2/single/senders/{id}/active
+{"receiver_id": null, "master_enable": true,
+ "activation": {"mode": null, "requested_time": null, "activation_time": null},
+ "transport_params": [{
+   "connection_uri": "ws://<host>:<port>/x-nmos/events/ws",
+   "connection_authorization": false,
+   "ext_is_07_source_id": "<source id>",
+   "ext_is_07_rest_api_url": "http://<host>:<port>/x-nmos/events/v1.0/sources/<source id>/"}]}
+```
+
+**Event receivers.** `insert_event_receiver` inserts a Receiver on
+`urn:x-nmos:transport:websocket` (`format: data`, `caps: {"media_types":
+["application/json"], "event_types": ["boolean"]}`) whose IS-05 constraints are
+`connection_uri`, `connection_authorization`, `ext_is_07_source_id`,
+`ext_is_07_rest_api_url`. Its activations go to `on_event_activation` (not to the MXL
+handler) as an `EventActivation { role, key, nmos_id, master_enable, peer_id,
+connection_uri, source_id, rest_api_url, cause }`. Or let the crate subscribe for you:
+
+```rust,ignore
+let client = nmos_events::EventsClient::new();
+let node = Node::new(settings, NodeImplementation::new(mxl_handler)
+    .events_client(client.clone()))?;            // connect → subscribe, disconnect → unsubscribe
+node.insert_event_receiver(EventReceiver::boolean("lsm-a-pgm", "replay")
+    .label("LSM A Tally Program"))?;
+let mut tally = client.watch("lsm-a-pgm");       // key = receiver key
+while tally.changed().await.is_ok() {
+    let s = tally.borrow().clone();              // s.value: Option<bool>, s.link: ok|lost|none
+}
+```
+
+IS-07 Senders and Receivers are not in `connections()`/`restore()`: their controller
+activates them again after a restart.
+
+### `nmos-events`
+
+The crate behind the feature, usable alone (no IS-04 in it):
+
+- `EventSources`: boolean sources by IS-04 Source id (`insert`, `set`, `set_at`,
+  `value`, `state`, `remove`, `changes()`), `router()` for the Events API and the
+  WebSocket (current state of every subscribed source on each `subscription` command,
+  `health` answers, pushes on change, everything again after a lag; closes a client
+  silent for 12 s), `close_connections()` sends `shutdown`.
+- `EventsClient`: `subscribe(key, connection_uri, source_id)`, `unsubscribe(key)`; one
+  WebSocket per `connection_uri` with every subscription on it (the full list on each
+  change), `health` every 5 s, *lost* after 12 s without a message or on a failed
+  connection, reconnect with backoff 1 s → 5 s and subscribe again. Per key a
+  `tokio::sync::watch` of `SubscriptionState { value, link, origin_timestamp,
+  creation_timestamp, received, connection_uri, source_id }` (`watch(key)`), and all
+  changes on one broadcast (`changes()`). `value` is `None` while unknown (no state yet,
+  link lost, not subscribed); `link` is `None` when not subscribed, `Lost` until the
+  WebSocket is open and after it fails, `Ok` while it is open.
+- `protocol`: the messages and TAI `Timestamp`s.
+
+## IS-07 conformance kit (`is07-kit`)
+
+Two binaries for any function's CI (`cargo install --git
+https://github.com/livemotionch/mxl-nmos --tag v0.2.0-lm.1 is07-kit`):
+
+```sh
+# An NMOS node with boolean IS-07 sources (default: Program Preview). Prints one JSON
+# line per source: name, source_id, flow_id, sender_id, connection_uri, value.
+# NMOS_REGISTRY_ADDRESS/NMOS_REGISTRY_PORT register it; RUST_LOG=nmos_events=debug
+# logs subscriptions.
+is07-fake-source --port 7105 --host 10.0.0.5 "Cam 1 Program" "Cam 1 Preview"
+curl -X PUT -H 'content-type: application/json' -d '{"value": true}' \
+    http://10.0.0.5:7105/fake/sources/Cam%201%20Program
+curl http://10.0.0.5:7105/fake/sources                   # ids and values
+
+# Connect a function's receiver to a sender over IS-05 (the sender's active filtered by
+# the receiver's constraints, sender_id, master_enable, activate_immediate), and back.
+is07-probe connect http://10.0.0.7:3312/x-nmos/connection/v1.2/single/receivers/<id> \
+                   http://10.0.0.5:7105/x-nmos/connection/v1.2/single/senders/<id>
+is07-probe disconnect http://10.0.0.7:3312/x-nmos/connection/v1.2/single/receivers/<id>
+
+# Watch a source: a JSON line per change; with --expect exit 0 when seen, 1 at the timeout.
+is07-probe watch ws://10.0.0.5:7105/x-nmos/events/ws <source_id> --expect true --timeout 5
+```
+
+The function under test reports its tally through its own status API; the scenarios
+every receiver passes are in lm-mxl-stack `docs/tally-is07.md` §7.1.
 
 ## Settings
 
@@ -132,6 +242,10 @@ random node id when there is no seed), `service_name_prefix` (mDNS instance name
 
 ## Tests
 
+`cargo test -p mxl-nmos -p nmos-events` and `cargo test --workspace --all-features` run
+the workspace (with `events`: the IS-07 resources against the schemas, a source node and
+a receiver node over a real WebSocket, the client against the server: late join, change,
+resubscribe, server gone → lost, back → state, the 12 s timeout on a paused clock).
 `cargo test` runs the unit tests, the IS-05 state machine on an injected TAI clock, the
 IS-04 resource and version rules, registration against a mock registry, and validates
 every served document against the official AMWA schemas (`tests/schemas`). CI also runs:

@@ -12,8 +12,15 @@ keywords = ["nmos", "mxl", "amwa", "broadcast"]
 categories = ["network-programming", "multimedia"]
 publish = false
 
+[workspace]
+members = [".", "nmos-events"]
+
 [features]
 default = []
+# IS-07 event sources (WebSocket senders) and event receivers as node resources,
+# with the nmos-events crate's Events API and WebSocket server on the node's
+# HTTP server and its client behind event receivers.
+events = ["dep:nmos-events"]
 # mDNS/DNS-SD registry browsing and node advertisement. Even with the feature,
 # both stay off unless `Settings::dns_sd` is true.
 dns-sd = ["dep:mdns-sd"]
@@ -23,6 +30,7 @@ axum = { version = "0.8.9", default-features = false, features = ["http1", "json
 futures = "0.3"
 hostname = "0.4"
 mdns-sd = { version = "0.21", optional = true }
+nmos-events = { version = "0.1.0", path = "nmos-events", optional = true }
 network-interface = "2.0"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 serde = { version = "1.0", features = ["derive"] }
